@@ -134,12 +134,15 @@ async def _cleanup_service_messages(context: ContextTypes.DEFAULT_TYPE, chat_id:
 
 async def _send(update: Update, text: str) -> None:
     message = update.effective_message
-    for chunk in split_message(text):
+    chunks = split_message(text)
+    for index, chunk in enumerate(chunks):
+        # Menyu oxirgi javobga biriktiriladi — eski xabarlar o'chsa ham tugmalar qoladi
+        markup = MAIN_KB if index == len(chunks) - 1 else None
         try:
-            await message.reply_text(to_telegram_html(chunk), parse_mode="HTML")
+            await message.reply_text(to_telegram_html(chunk), parse_mode="HTML", reply_markup=markup)
         except BadRequest:
             log.warning("HTML formatting failed, sending plain text")
-            await message.reply_text(chunk)
+            await message.reply_text(chunk, reply_markup=markup)
 
 
 async def _keep_typing(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
@@ -361,15 +364,22 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _deny(update)
         return
 
+    try:
+        await _chat_turn(update, context)
+    finally:
+        # Buyruq/tugma xabarlari javobdan KEYIN o'chiriladi: menyu yangi javobda
+        # turgani uchun Telegram pastki tugmalarni olib tashlamaydi
+        await _cleanup_service_messages(context, update.effective_chat.id)
+
+
+async def _chat_turn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     chat_id = update.effective_chat.id
     db: Database = context.bot_data["db"]
 
-    await _cleanup_service_messages(context, chat_id)
-
     blocks, notes = await files.collect_blocks(message, context.bot)
     for note in notes:
-        await message.reply_text(note)
+        await message.reply_text(note, reply_markup=MAIN_KB)
     if not blocks:
         return
 
@@ -389,7 +399,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             "No AI provider could respond:\n"
             f"{error.summary()}\n\n"
             "If the balance ran out, add a free provider key to .env "
-            "(GEMINI_API_KEY — aistudio.google.com) and restart the bot."
+            "(GEMINI_API_KEY — aistudio.google.com) and restart the bot.",
+            reply_markup=MAIN_KB,
         )
     finally:
         typing.cancel()
