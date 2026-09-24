@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+from contextlib import suppress
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -9,11 +11,12 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    Message,
     ReplyKeyboardMarkup,
     Update,
 )
 from telegram.constants import ChatAction
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -84,6 +87,51 @@ def _authorized(update: Update) -> bool:
     return user is not None and user.id in config.ALLOWED_USER_IDS
 
 
+# --- Buyruq/tugma xabarlarini tozalash -------------------------------------
+# Buyruq yoki tugma bosilganda userning xabari va botning javoblari eslab qolinadi.
+# Oddiy suhbat davom etganda (on_message) ularning hammasi o'chiriladi.
+
+
+async def _track(context: ContextTypes.DEFAULT_TYPE, chat_id: int, *message_ids: int) -> None:
+    db: Database = context.bot_data["db"]
+    await db.add_service_messages(chat_id, list(message_ids))
+
+
+def service(handler):
+    """Buyruq/tugma handleri: userning buyruq xabarini keyin o'chirish uchun eslab qoladi."""
+
+    @functools.wraps(handler)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message is not None and _authorized(update):
+            await _track(context, message.chat_id, message.message_id)
+        await handler(update, context)
+
+    return wrapper
+
+
+async def _reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs) -> Message:
+    """reply_text + javobni keyin o'chirish uchun eslab qoladi."""
+    sent = await update.effective_message.reply_text(text, **kwargs)
+    await _track(context, sent.chat_id, sent.message_id)
+    return sent
+
+
+async def _cleanup_service_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    db: Database = context.bot_data["db"]
+    message_ids = await db.pop_service_messages(chat_id)
+    for start in range(0, len(message_ids), 100):  # deleteMessages: ko'pi bilan 100 ta
+        chunk = message_ids[start:start + 100]
+        try:
+            await context.bot.delete_messages(chat_id, chunk)
+        except TelegramError:
+            # Masalan, 48 soatdan eski xabarlar — qolganlarini bittalab o'chiramiz
+            log.debug("Bulk delete failed in chat %s, deleting one by one", chat_id)
+            for message_id in chunk:
+                with suppress(TelegramError):
+                    await context.bot.delete_message(chat_id, message_id)
+
+
 async def _send(update: Update, text: str) -> None:
     message = update.effective_message
     for chunk in split_message(text):
@@ -112,39 +160,46 @@ def _reminder_when(row, zone: ZoneInfo) -> str:
     return f"{local:%Y-%m-%d %H:%M}"
 
 
+@service
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
         return
     user = update.effective_user
     name = (user.first_name if user else None) or "there"
-    await update.effective_message.reply_text(f"Hi, {name}!\n\n{HELP_TEXT}", reply_markup=MAIN_KB)
+    await _reply(update, context, f"Hi, {name}!\n\n{HELP_TEXT}", reply_markup=MAIN_KB)
 
 
+@service
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
         return
-    await update.effective_message.reply_text(HELP_TEXT, reply_markup=MAIN_KB)
+    await _reply(update, context, HELP_TEXT, reply_markup=MAIN_KB)
 
 
+@service
 async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _send(update, f"Telegram ID: `{_user_id(update)}`")
+    await _reply(update, context, f"Telegram ID: <code>{_user_id(update)}</code>", parse_mode="HTML")
 
 
+@service
 async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
         return
     db: Database = context.bot_data["db"]
     await db.new_conversation(update.effective_chat.id)
-    await update.effective_message.reply_text(
+    await _reply(
+        update,
+        context,
         "🆕 New chat started. Your previous chat is saved — you can go back to it "
         f"anytime via {BTN_CHATS}.",
         reply_markup=MAIN_KB,
     )
 
 
+@service
 async def chats_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
@@ -152,18 +207,21 @@ async def chats_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     db: Database = context.bot_data["db"]
     rows = await db.list_conversations(update.effective_chat.id, limit=10)
     if not rows:
-        await update.effective_message.reply_text("No chats yet.")
+        await _reply(update, context, "No chats yet.")
         return
     buttons = [
         [InlineKeyboardButton(row["title"] or "New chat", callback_data=f"conv:{row['id']}")]
         for row in rows
     ]
-    await update.effective_message.reply_text(
+    await _reply(
+        update,
+        context,
         "💬 Your recent chats — pick one:",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
 
+@service
 async def reminders_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
@@ -174,7 +232,7 @@ async def reminders_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     zone = ZoneInfo(tz)
     rows = await db.list_reminders(chat_id)
     if not rows:
-        await update.effective_message.reply_text("No pending reminders.")
+        await _reply(update, context, "No pending reminders.")
         return
     lines = ["<b>⏰ Reminders</b>"]
     buttons = []
@@ -182,11 +240,14 @@ async def reminders_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         when = _reminder_when(row, zone)
         lines.append(f"#{row['id']} — {row['text']} — {when} ({REPEAT_LABELS[row['repeat']]})")
         buttons.append([InlineKeyboardButton(f"🗑 Cancel #{row['id']}", callback_data=f"remdel:{row['id']}")])
-    await update.effective_message.reply_text(
+    await _reply(
+        update,
+        context,
         "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons)
     )
 
 
+@service
 async def todos_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
@@ -194,7 +255,7 @@ async def todos_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     db: Database = context.bot_data["db"]
     rows = await db.list_todos(update.effective_chat.id, include_done=False)
     if not rows:
-        await update.effective_message.reply_text("Task list is empty.")
+        await _reply(update, context, "Task list is empty.")
         return
     lines = ["<b>✅ Tasks</b>"]
     buttons = []
@@ -204,11 +265,14 @@ async def todos_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             InlineKeyboardButton(f"✔ Done #{row['id']}", callback_data=f"tododone:{row['id']}"),
             InlineKeyboardButton(f"🗑 Delete #{row['id']}", callback_data=f"tododel:{row['id']}"),
         ])
-    await update.effective_message.reply_text(
+    await _reply(
+        update,
+        context,
         "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons)
     )
 
 
+@service
 async def memory_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
@@ -216,14 +280,16 @@ async def memory_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     db: Database = context.bot_data["db"]
     rows = await db.list_memories(update.effective_chat.id)
     if not rows:
-        await update.effective_message.reply_text("I haven't remembered anything about you yet.")
+        await _reply(update, context, "I haven't remembered anything about you yet.")
         return
     lines = ["<b>🧠 What I remember about you</b>"]
     buttons = []
     for row in rows:
         lines.append(f"#{row['id']} — {row['fact']}")
         buttons.append([InlineKeyboardButton(f"🗑 Delete #{row['id']}", callback_data=f"memdel:{row['id']}")])
-    await update.effective_message.reply_text(
+    await _reply(
+        update,
+        context,
         "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons)
     )
 
@@ -298,6 +364,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     message = update.effective_message
     chat_id = update.effective_chat.id
     db: Database = context.bot_data["db"]
+
+    await _cleanup_service_messages(context, chat_id)
 
     blocks, notes = await files.collect_blocks(message, context.bot)
     for note in notes:

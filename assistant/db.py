@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS reminders (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_active ON reminders (active, due_at);
+
+-- Buyruq/tugma xabarlari va ularga bot javoblari: oddiy suhbat davom etganda o'chiriladi
+CREATE TABLE IF NOT EXISTS service_messages (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 """
 
 DEFAULT_TITLE = "New chat"
@@ -238,6 +245,26 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
         return [json.loads(row["content"]) for row in rows]
+
+    # --- xizmat xabarlari (buyruq / tugma) -----------------------------------
+
+    async def add_service_messages(self, chat_id: int, message_ids: list[int]) -> None:
+        await self.conn.executemany(
+            "INSERT OR IGNORE INTO service_messages (chat_id, message_id) VALUES (?, ?)",
+            [(chat_id, message_id) for message_id in message_ids],
+        )
+        await self._commit()
+
+    async def pop_service_messages(self, chat_id: int) -> list[int]:
+        async with self.conn.execute(
+            "SELECT message_id FROM service_messages WHERE chat_id = ? ORDER BY message_id",
+            (chat_id,),
+        ) as cur:
+            message_ids = [row["message_id"] for row in await cur.fetchall()]
+        if message_ids:
+            await self.conn.execute("DELETE FROM service_messages WHERE chat_id = ?", (chat_id,))
+            await self._commit()
+        return message_ids
 
     # --- xotira (foydalanuvchi haqida, suhbatdan mustaqil) ------------------
 
