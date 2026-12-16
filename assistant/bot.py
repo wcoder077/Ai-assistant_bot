@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import logging
 from contextlib import suppress
 from datetime import datetime
@@ -241,7 +242,8 @@ async def reminders_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     buttons = []
     for row in rows:
         when = _reminder_when(row, zone)
-        lines.append(f"#{row['id']} — {row['text']} — {when} ({REPEAT_LABELS[row['repeat']]})")
+        text = html.escape(row["text"])
+        lines.append(f"#{row['id']} — {text} — {when} ({REPEAT_LABELS[row['repeat']]})")
         buttons.append([InlineKeyboardButton(f"🗑 Cancel #{row['id']}", callback_data=f"remdel:{row['id']}")])
     await _reply(
         update,
@@ -263,7 +265,7 @@ async def todos_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines = ["<b>✅ Tasks</b>"]
     buttons = []
     for row in rows:
-        lines.append(f"#{row['id']} — {row['text']}")
+        lines.append(f"#{row['id']} — {html.escape(row['text'])}")
         buttons.append([
             InlineKeyboardButton(f"✔ Done #{row['id']}", callback_data=f"tododone:{row['id']}"),
             InlineKeyboardButton(f"🗑 Delete #{row['id']}", callback_data=f"tododel:{row['id']}"),
@@ -288,7 +290,7 @@ async def memory_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lines = ["<b>🧠 What I remember about you</b>"]
     buttons = []
     for row in rows:
-        lines.append(f"#{row['id']} — {row['fact']}")
+        lines.append(f"#{row['id']} — {html.escape(row['fact'])}")
         buttons.append([InlineKeyboardButton(f"🗑 Delete #{row['id']}", callback_data=f"memdel:{row['id']}")])
     await _reply(
         update,
